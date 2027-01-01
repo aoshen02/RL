@@ -270,7 +270,7 @@ def _configure_nvfp4_pertoken_engine_kwargs(
 
     # This module subclasses vLLM types and is intentionally imported only in
     # the vLLM worker environment, not by Megatron training workers.
-    from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken import (
+    from nemo_rl.models.generation.vllm.quantization.fp8 import (
         configure_nvfp4_pertoken_engine_kwargs,
     )
 
@@ -1481,25 +1481,6 @@ class VllmGenerationWorkerImpl(BaseVllmGenerationWorker):
             "report_device_id", args=tuple()
         )
         return cast(list[str], list_of_worker_results)
-
-    def prepare_refit_info(
-        self, state_dict_info: dict[str, Any]
-    ) -> Optional[list[str]]:
-        """Prepare the info for refit.
-
-        Returns the parameter names the engine wants pre-quantized on the
-        trainer (vllm_cfg.refit_prequantize), or None.
-        """
-        from nemo_rl.models.generation.vllm.quantization import fp8
-
-        results = self.llm.collective_rpc(
-            "prepare_refit_info",
-            args=(state_dict_info, fp8.serialize_fp8_config()),
-        )
-        # Union across the engine's TP/PP workers: with pipeline parallelism
-        # each shard only classifies its local parameters as fp8-eligible.
-        names = sorted({name for result in results if result for name in result})
-        return names or None
 
     def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
         """Initialize vLLM's native WeightTransferEngine on this worker."""
