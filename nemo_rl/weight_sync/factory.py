@@ -100,6 +100,26 @@ def create_weight_synchronizer(
             policy, generation, checkpoint_engine_config
         )
 
+    if (
+        generation_backend == VLLM_BACKEND
+        and checkpoint_engine_config is None
+        and generation.cfg.get("refit_transport") is None
+    ):
+        from nemo_rl.weight_sync.vllm_weight_transfer_synchronizer import (
+            VllmWeightTransferSynchronizer,
+        )
+
+        return VllmWeightTransferSynchronizer(
+            policy=policy,
+            generation=generation,
+            colocated=colocated,
+            train_cluster=train_cluster,
+            inference_cluster=inference_cluster,
+            refit_buffer_size_gb=refit_buffer_size_gb,
+            refit_timeout_s=refit_timeout_s,
+            offload_policy_before_refit=offload_policy_before_refit,
+        )
+
     if generation_backend == MEGATRON_BACKEND:
         from nemo_rl.weight_sync.megatron_weight_synchronizer import (
             MegatronWeightSynchronizer,

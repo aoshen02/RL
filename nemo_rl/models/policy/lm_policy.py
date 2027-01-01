@@ -1250,6 +1250,48 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         )
         return futures
 
+    def init_vllm_weight_transfer(
+        self,
+        *,
+        init_info: dict[str, Any],
+        client: Any,
+    ) -> None:
+        """Initialize vLLM native WeightTransferTrainerEngine on policy workers."""
+        ray.get(
+            self.worker_group.run_all_workers_single_data(
+                "init_vllm_weight_transfer",
+                init_info=init_info,
+                client=client,
+            )
+        )
+
+    def sync_weights_via_vllm_wte(
+        self,
+        *,
+        backend: str,
+        client: Any,
+        weight_version: str,
+        kv_scales: Optional[dict[str, float]] = None,
+        refit_timeout_s: Optional[float] = None,
+    ) -> list[ray.ObjectRef]:
+        """Stream policy weights to vLLM workers via native WeightTransferEngine."""
+        return self.worker_group.run_all_workers_single_data(
+            "sync_weights_via_vllm_wte",
+            backend=backend,
+            client=client,
+            weight_version=weight_version,
+            kv_scales=kv_scales,
+            refit_timeout_s=refit_timeout_s,
+        )
+
+    def shutdown_vllm_weight_transfer(self) -> None:
+        """Shut down vLLM native WeightTransferTrainerEngine on policy workers."""
+        ray.get(
+            self.worker_group.run_all_workers_single_data(
+                "shutdown_vllm_weight_transfer",
+            )
+        )
+
     def broadcast_weights_for_collective(
         self,
         kv_scales: Optional[dict[str, float]] = None,
