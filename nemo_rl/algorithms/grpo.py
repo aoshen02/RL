@@ -204,9 +204,6 @@ from nemo_rl.utils.path_utils import (
 )
 from nemo_rl.utils.timer import TimeoutChecker, Timer
 from nemo_rl.utils.venvs import make_actor_runtime_env
-from nemo_rl.weight_sync.checkpoint_engine_config import (
-    checkpoint_engine_refit_config,
-)
 from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
 )
@@ -1182,10 +1179,6 @@ def setup(
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
     generation_config["model_name"] = policy_config["model_name"]  # Needed for vLLM
     generation_config["_debug_payload_metrics"] = grpo_config.debug_payload_metrics
-    remote_transport = None
-    remote_synchronizer_cls = None
-    remote_baseline_init_refs: list[Any] = []
-    checkpoint_engine_config = None
 
     # Worker initialization timing stats — populated as each phase completes.
     setup_timing_metrics = SetupTimingMetrics()
@@ -1239,11 +1232,6 @@ def setup(
             **extra_policy_kwargs,
         )
         p.debug_payload_metrics = grpo_config.debug_payload_metrics
-        if remote_transport is not None:
-            assert remote_synchronizer_cls is not None
-            remote_baseline_init_refs.extend(
-                remote_synchronizer_cls.start_baseline(p, remote_transport)
-            )
         return p, time.perf_counter() - t0
 
     def init_vllm():
@@ -1669,15 +1657,21 @@ def setup(
             MegatronGeneration.verify_served_addresses(
                 policy_generation.dp_openai_server_base_urls, reserved_urls
             )
-    # if it is not colocated inference, initialize collective communication for update weights
-    elif (
-        not colocated_inference
-        and backend != "sglang"
-        and remote_transport is None
-        and checkpoint_engine_config is None
-    ):
+    elif backend == "vllm":
         t0 = time.perf_counter()
-        # init collective; these refits need an attached weight synchronizer.
+        policy_generation.weight_synchronizer = create_weight_synchronizer(
+            policy=policy,
+            generation=policy_generation,
+            generation_backend=backend,
+            colocated=colocated_inference,
+            train_cluster=train_cluster,
+            inference_cluster=inference_cluster,
+            refit_buffer_size_gb=policy_config.get("refit_buffer_size_gb"),
+        )
+        policy_generation.weight_synchronizer.init_communicator()
+        setup_timing_metrics.collective_init_time_s = time.perf_counter() - t0
+    elif not colocated_inference and backend != "sglang":
+        t0 = time.perf_counter()
         if nccl_reshard_refit_enabled or offload_policy_before_refit:
             policy_generation.weight_synchronizer = create_weight_synchronizer(
                 policy=policy,
@@ -1706,46 +1700,7 @@ def setup(
             ray.get(futures_train + futures_inference)
         setup_timing_metrics.collective_init_time_s = time.perf_counter() - t0
 
-    if remote_transport is not None:
-        t0 = time.perf_counter()
-        assert isinstance(policy_generation, VllmGeneration)
-        assert remote_synchronizer_cls is not None
-        refit_config = generation_config["refit_cfg"]
-        assert refit_config is not None
-        policy_generation.weight_synchronizer = remote_synchronizer_cls(
-            policy,
-            policy_generation,
-            transport=remote_transport,
-            api_key_env_var=generation_config["vllm_cfg"].get(
-                "http_refit_api_key_env_var"
-            ),
-            request_timeout_s=refit_config.sparse.request_timeout_s,
-            baseline_init_refs=remote_baseline_init_refs,
-        )
-        policy_generation.weight_synchronizer.init_communicator()
-        setup_timing_metrics.extras[f"vllm_{remote_transport}_sparse_init_time_s"] = (
-            time.perf_counter() - t0
-        )
-    elif checkpoint_engine_config is not None:
-        t0 = time.perf_counter()
-        assert isinstance(policy_generation, VllmGeneration)
-        policy_generation.weight_synchronizer = create_weight_synchronizer(
-            policy=policy,
-            generation=policy_generation,
-            generation_backend=backend,
-            colocated=colocated_inference,
-            train_cluster=train_cluster,
-            inference_cluster=inference_cluster,
-        )
-        policy_generation.weight_synchronizer.init_communicator()
-        setup_timing_metrics.vllm_checkpoint_engine_init_time_s = (
-            time.perf_counter() - t0
-        )
-        print(
-            f"Using checkpoint-engine refit backend: {checkpoint_engine_config['backend']}",
-            flush=True,
-        )
-    elif backend == "sglang":
+    if backend == "sglang":
         t0 = time.perf_counter()
         policy_generation.weight_synchronizer = create_weight_synchronizer(
             policy=policy,

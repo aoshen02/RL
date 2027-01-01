@@ -41,9 +41,6 @@ from nemo_rl.models.generation.interfaces import (
     resolve_routed_experts_dtype,
     verify_right_padding,
 )
-from nemo_rl.models.generation.vllm.checkpoint_engine import (
-    VllmCheckpointEngineRpcMixin,
-)
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
@@ -86,9 +83,6 @@ from nemo_rl.telemetry.span_groups import RLSpanGroup
 from nemo_rl.utils import compile_cache
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
 from nemo_rl.utils.nvml import log_gpu_memory_diagnostics
-from nemo_rl.weight_sync.checkpoint_engine_config import (
-    checkpoint_engine_refit_config,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -564,13 +558,6 @@ class BaseVllmGenerationWorker:
         # (vllm-project/vllm#55370, encoder cudagraphs). Users can opt back in via
         # policy.generation.vllm_kwargs.mm_device_do_normalize=true.
         vllm_kwargs.setdefault("mm_device_do_normalize", False)
-        checkpoint_engine_config = checkpoint_engine_refit_config(self.cfg)
-        if checkpoint_engine_config is not None:
-            from nemo_rl.models.generation.vllm.checkpoint_engine import (
-                configure_nixl_worker,
-            )
-
-            configure_nixl_worker(self.cfg, vllm_kwargs)
 
         # A speculative_config with num_speculative_tokens == 0 is the supported
         # way to disable speculative decoding (e.g. MTP) from a launch script
@@ -1075,7 +1062,7 @@ class BaseVllmGenerationWorker:
             receiver.stop_zmq_sparse_refit_relay()
 
 
-class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationWorker):
+class VllmGenerationWorkerImpl(BaseVllmGenerationWorker):
     def _generate_idle_dp_batch(self) -> None:
         assert self.llm is not None
         sampling_params = self.SamplingParams(

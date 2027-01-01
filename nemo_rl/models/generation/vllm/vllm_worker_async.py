@@ -90,9 +90,6 @@ from nemo_rl.models.generation.prefix_recovery.state import _RequestCaptureState
 from nemo_rl.models.generation.prefix_recovery.write_pipeline import PREFIX_WRITE_LIMITS
 from nemo_rl.models.generation.rollout_result import RolloutResult
 from nemo_rl.models.generation.score_centering import validate_score_centering_request
-from nemo_rl.models.generation.vllm.checkpoint_engine import (
-    VllmAsyncCheckpointEngineRpcMixin,
-)
 from nemo_rl.models.generation.vllm.collective_rpc import (
     resolve_collective_rpc_result,
 )
@@ -406,10 +403,7 @@ class _AsyncLLMHTTPClient:
         return await self._run_on_engine_loop(read)
 
 
-class VllmAsyncGenerationWorkerImpl(
-    VllmAsyncCheckpointEngineRpcMixin,
-    BaseVllmGenerationWorker,
-):
+class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
     _prefix_writer: PrefixWriterPool | None
     _packed_capture_hook: PackedCaptureLogprobs | None
     # token_capture.forest.invalidate_rewritten_history, set by
