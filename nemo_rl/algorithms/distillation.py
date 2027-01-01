@@ -106,9 +106,6 @@ from nemo_rl.utils.logger import (
 )
 from nemo_rl.utils.nsys import maybe_gpu_profile_step
 from nemo_rl.utils.timer import TimeoutChecker, Timer
-from nemo_rl.weight_sync.checkpoint_engine_config import (
-    checkpoint_engine_refit_config,
-)
 from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
 )
@@ -264,7 +261,6 @@ def setup(
     real_quant = generation_config["backend"] == "vllm" and bool(
         generation_config.get("real_quant")
     )
-    checkpoint_engine_config = None
     configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
         vllm_config = cast(VllmConfig, generation_config)
@@ -272,7 +268,6 @@ def setup(
             policy_config, entry_point="distillation"
         )
         normalize_vllm_refit_config(vllm_config)
-        checkpoint_engine_config = checkpoint_engine_refit_config(vllm_config)
 
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
 
@@ -597,7 +592,7 @@ def setup(
         # Reload the real-quant policy offloaded for vLLM startup.
         student_policy.prepare_for_training()
 
-    managed_refit = checkpoint_engine_config is not None or offload_policy_before_refit
+    managed_refit = backend == "vllm" or offload_policy_before_refit
     if managed_refit:
         assert isinstance(student_generation, VllmGeneration)
         student_generation.weight_synchronizer = create_weight_synchronizer(

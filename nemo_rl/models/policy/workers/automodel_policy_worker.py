@@ -113,11 +113,6 @@ from nemo_rl.models.policy.utils import (
     send_hf_buckets_via_ipc_actor_impl,
 )
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
-from nemo_rl.models.policy.workers.checkpoint_engine import (
-    AutomodelCheckpointEngineSendMixin,
-    PolicyCheckpointEngineMixin,
-    maybe_preinit_nixl_checkpoint_engine,
-)
 from nemo_rl.models.policy.workers.patches import (
     apply_transformer_engine_patch,
 )
@@ -633,8 +628,6 @@ def _maybe_adapt_tensor_to_hf(
 # This is useful when using worker extension classes.
 class AutomodelPolicyWorkerImpl(
     TQWorkerMixin,
-    AutomodelCheckpointEngineSendMixin,
-    PolicyCheckpointEngineMixin,
     AbstractPolicyWorker,
     ColocatablePolicyInterface,
 ):
@@ -752,7 +745,6 @@ class AutomodelPolicyWorkerImpl(
         self.dp_size = distributed_context.dp_size
         self.tp_size = distributed_context.tp_size
         self.cp_size = distributed_context.cp_size
-        self._nixl_preinit_agent = maybe_preinit_nixl_checkpoint_engine(config)
 
         # Initialize checkpoint manager now that distributed is set up
         requires_synchronous_checkpoint = (

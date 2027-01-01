@@ -151,6 +151,11 @@ class VllmWeightTransferSynchronizer(WeightSynchronizer):
             init_info["packed_buffer_size_bytes"] = int(
                 float(self._refit_buffer_size_gb) * (1024**3)
             )
+        else:
+            # Default to 4 GiB packed buffers for high-VRAM NVL72/Hopper links.
+            init_info["packed_buffer_size_bytes"] = 4 * (1024**3)
+        if self._backend in ("nccl", "sparse_nccl"):
+            init_info["use_load_plan"] = True
         if self._backend in ("nccl", "sparse_nccl", "nccl_m2n"):
             if self._train_cluster is None:
                 raise ValueError(

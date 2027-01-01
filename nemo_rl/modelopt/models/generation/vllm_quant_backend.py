@@ -26,7 +26,6 @@ from nemo_rl.modelopt.models.generation.vllm_quant_moe_amax import (
     route_moe_input_quantizer_amax,
 )
 from nemo_rl.modelopt.utils import MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS
-from nemo_rl.models.generation.vllm.checkpoint_engine import VllmCheckpointEngineMixin
 from nemo_rl.models.generation.vllm.patches import modelopt_moe_amax_aliases
 from nemo_rl.models.generation.vllm.speculator_runtime import ModelUpdateCoverage
 from nemo_rl.models.generation.vllm.vllm_backend import (
@@ -271,9 +270,3 @@ class VllmQuantInternalWorkerExtension(VllmInternalWorkerExtension):
             "positive_amax": positive_amax,
             "kv_amax": kv_amax,
         }
-
-
-class VllmQuantInternalWorkerExtensionWithCheckpointEngine(
-    VllmCheckpointEngineMixin, VllmQuantInternalWorkerExtension
-):
-    """ModelOpt worker extension with checkpoint-engine refit support."""
