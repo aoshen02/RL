@@ -802,6 +802,19 @@ class BaseVllmGenerationWorker:
         register_vllm_video_loader(self.cfg)
         _configure_nvfp4_pertoken_engine_kwargs(self.cfg, llm_kwargs)
         _use_vllm_sampling_defaults(llm_kwargs)
+        if "weight_transfer_config" not in llm_kwargs:
+            from vllm.config.weight_transfer import WeightTransferConfig
+
+            from nemo_rl.weight_sync.vllm_weight_transfer_synchronizer import (
+                resolve_vllm_weight_transfer_backend,
+            )
+
+            colocated = bool((self.cfg.get("colocated") or {}).get("enabled", False))
+            llm_kwargs["weight_transfer_config"] = WeightTransferConfig(
+                backend=resolve_vllm_weight_transfer_backend(
+                    self.cfg, colocated=colocated
+                )
+            )
         llm_kwargs.setdefault("worker_extension_cls", default_worker_extension_cls)
         _maybe_enable_vllm_native_tracing(llm_kwargs)
         # Seed every node this engine runs on before it compiles.
@@ -1512,110 +1525,43 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         names = sorted({name for result in results if result for name in result})
         return names or None
 
-    @wrap_with_nvtx_name("vllm_genertion_worker/update_weights_via_ipc_zmq")
-    def update_weights_via_ipc_zmq(self) -> bool:
-        """Update weights from IPC handles via ZMQ socket."""
-        try:
-            assert self.llm is not None, (
-                "Attempting to update weights with either an uninitialized vLLM or non-model-owner"
-            )
+    def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
+        """Initialize vLLM's native WeightTransferEngine on this worker."""
+        from vllm.distributed.weight_transfer.base import WeightTransferInitRequest
 
-            if self.cfg["vllm_cfg"]["async_engine"]:
-                raise RuntimeError(
-                    "update_weights_via_ipc_zmq cannot be used with async_engine=True. Use update_weights_via_ipc_zmq_async instead."
-                )
-
-            result_or_coro = self.llm.collective_rpc(
-                "update_weights_via_ipc_zmq",
-                args=tuple(),
-            )
-            worker_results = cast(list[bool], result_or_coro)
-
-            if not worker_results or not all(worker_results):
-                print(
-                    f"Error: Worker failed to update weights. Results: {worker_results}"
-                )
-                return False
-            return True
-        except Exception as e:
-            print(f"Exception during collective_rpc for weight update: {e}")
-            import traceback
-
-            traceback.print_exc()
-            return False
-
-    @wrap_with_nvtx_name("vllm_genertion_worker/update_weights_from_collective")
-    def update_weights_from_collective(
-        self, refit_timeout_s: Optional[float] = None
-    ) -> bool:
-        """Update the model weights from collective communication."""
-        try:
-            assert self.llm is not None, (
-                "Attempting to update weights with either an uninitialized vLLM or non-model-owner"
-            )
-
-            if self.cfg["vllm_cfg"]["async_engine"]:
-                raise RuntimeError(
-                    "update_weights_from_collective can only be used with async_engine=False. Use update_weights_from_collective_async instead."
-                )
-
-            result_or_coro = self.llm.collective_rpc(
-                "update_weights_from_collective",
-                args=(refit_timeout_s, self._refit_with_reload_api_enabled()),
-            )
-            worker_results = cast(list[bool], result_or_coro)
-
-            if not worker_results or not all(worker_results):
-                print(
-                    f"Error: Worker failed to update weights. Results: {worker_results}"
-                )
-                return False
-            return True
-        except Exception as e:
-            # Propagate a deliberate abort instead of folding it into `return False`. It
-            # is the controller's signal to rebuild over the survivors and retry; reported
-            # as a generic failure it just ends the run, which is the wedge this exists to
-            # replace.
-            #
-            # Matched by message, not by type, and that is not belt-and-braces. vLLM's
-            # EngineCore RPC stringifies the worker exception and re-raises it client-side
-            # as a bare Exception, so the RefitAborted raised inside the engine arrives
-            # here as Exception(str) and a plain `except RefitAborted` never fires. Job
-            # 6484412 is the proof: the deadline fired, the abort was named in the log, and
-            # the run still wedged at step 4 because this handler did not match.
-            if is_refit_abort(e):
-                raise RefitAborted(str(e)) from e
-            print(f"Exception during collective_rpc for weight update: {e}")
-            import traceback
-
-            traceback.print_exc()
-            return False
-
-    def init_nccl_reshard_comm_group(
-        self,
-        rank_prefix: int,
-        pp_ips: list[str],
-        pp_ports: list[int],
-        pp_size: int,
-        train_ranks_per_stage: int,
-        sub_world_size: int,
-    ) -> None:
-        """Forward nccl_reshard bulk-path comm group init to vLLM backend workers."""
-        self.llm.collective_rpc(
-            "init_nccl_reshard_comm_group",
-            args=(
-                rank_prefix,
-                pp_ips,
-                pp_ports,
-                pp_size,
-                train_ranks_per_stage,
-                sub_world_size,
-            ),
+        assert self.llm is not None
+        self.llm.init_weight_transfer_engine(
+            WeightTransferInitRequest(init_info=init_info)
         )
 
-    def prepare_nccl_reshard_refit_info(self, refit_info: dict) -> None:
-        """Forward refit info to vLLM backend workers."""
-        self.llm.collective_rpc("prepare_nccl_reshard_refit_info", args=(refit_info,))
+    def start_weight_update(self, weight_version: str | None = None) -> None:
+        """Begin a native vLLM weight-update session."""
+        assert self.llm is not None
+        self.llm.start_weight_update(weight_version=weight_version)
+
+    def start_draft_weight_update(self, weight_version: str | None = None) -> None:
+        """Begin a native vLLM speculative-draft weight-update session."""
+        assert self.llm is not None
+        self.llm.start_draft_weight_update(weight_version=weight_version)
+
+    def update_weights(
+        self, update_info: dict[str, Any] | list[dict[str, Any]]
+    ) -> None:
+        """Receive one weight-update payload via vLLM's native WeightTransferEngine."""
+        from vllm.distributed.weight_transfer.base import WeightTransferUpdateRequest
+
+        assert self.llm is not None
+        self.llm.update_weights(WeightTransferUpdateRequest(update_info=update_info))
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        """Finalize a native vLLM weight-update session."""
+        assert self.llm is not None
+        self.llm.finish_weight_update(weight_version=weight_version)
+
+    def shutdown_weight_transfer_engine(self) -> None:
+        """Shut down vLLM's native WeightTransferEngine."""
+        if self.llm is not None:
+            self.llm.shutdown_weight_transfer_engine()
 
     def nccl_reshard_refit(self, refit_timeout_s: Optional[float] = None) -> bool:
         """Receive weights from training workers via nccl_reshard (xferdtensor)."""

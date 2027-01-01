@@ -670,12 +670,18 @@ class VllmAsyncGenerationWorkerImpl(
             )
             self.stat_loggers.append(SnapshotStatLogger)
 
-        # AsyncEngineArgs leaves kv_events_config dicts unconverted.
+        # AsyncEngineArgs leaves kv_events_config and weight_transfer_config dicts unconverted.
         if isinstance(llm_kwargs.get("kv_events_config"), dict):
             from vllm.config import KVEventsConfig
 
             llm_kwargs["kv_events_config"] = KVEventsConfig(
                 **llm_kwargs["kv_events_config"]
+            )
+        if isinstance(llm_kwargs.get("weight_transfer_config"), dict):
+            from vllm.config.weight_transfer import WeightTransferConfig
+
+            llm_kwargs["weight_transfer_config"] = WeightTransferConfig(
+                **llm_kwargs["weight_transfer_config"]
             )
 
         self.llm_async_engine_args = AsyncEngineArgs(**llm_kwargs)
@@ -2241,127 +2247,54 @@ class VllmAsyncGenerationWorkerImpl(
         assert self.llm is not None
         await self.llm.reset_encoder_cache()
 
-    async def update_weights_via_ipc_zmq_async(
-        self,
-    ) -> bool:
-        """Async version of update_weights_via_ipc_zmq."""
-        try:
-            assert self.llm is not None, (
-                "Attempting to update weights with either an uninitialized vLLM or non-model-owner"
-            )
-
-            if not self.cfg["vllm_cfg"]["async_engine"]:
-                raise RuntimeError(
-                    "update_weights_via_ipc_zmq_async can only be used with async_engine=True. Use update_weights_via_ipc_zmq instead."
-                )
-
-            # TODO: switch to update_weights_from_local_ipc_handles for better performance once collectively report_device_id is supported in asyncLLM initialization
-            result_or_coro = await self.llm.collective_rpc(
-                "update_weights_via_ipc_zmq",
-                args=tuple(),
-            )
-
-            if asyncio.iscoroutine(result_or_coro):
-                worker_results = await result_or_coro
-            else:
-                worker_results = result_or_coro
-
-            worker_results = cast(list[bool], worker_results)
-
-            if not worker_results or not all(worker_results):
-                print(
-                    f"Error: Worker failed to update weights. Results: {worker_results}"
-                )
-                return False
-            await self._reset_encoder_cache_after_weight_update()
-            return True
-        except Exception as e:
-            print(f"Exception during collective_rpc for weight update: {e}")
-            import traceback
-
-            traceback.print_exc()
-            return False
-
-    async def update_weights_from_collective_async(
-        self, refit_timeout_s: float | None = None
-    ) -> bool:
-        """Async version of update_weights_from_collective."""
-        try:
-            assert self.llm is not None, (
-                "Attempting to update weights with either an uninitialized vLLM or non-model-owner"
-            )
-
-            if not self.cfg["vllm_cfg"]["async_engine"]:
-                raise RuntimeError(
-                    "update_weights_from_collective_async can only be used with async_engine=True. Use update_weights_from_collective instead."
-                )
-
-            result_or_coro = await self.llm.collective_rpc(
-                "update_weights_from_collective",
-                args=(refit_timeout_s, self._refit_with_reload_api_enabled()),
-            )
-
-            if asyncio.iscoroutine(result_or_coro):
-                worker_results = await result_or_coro
-            else:
-                worker_results = result_or_coro
-
-            worker_results = cast(list[bool], worker_results)
-
-            if not worker_results or not all(worker_results):
-                print(
-                    f"Error: Worker failed to update weights. Results: {worker_results}"
-                )
-                return False
-            await self._reset_encoder_cache_after_weight_update()
-            return True
-        except Exception as e:
-            # Propagate a deliberate abort instead of folding it into `return False`. It
-            # is the controller's signal to rebuild over the survivors and retry; reported
-            # as a generic failure it just ends the run, which is the wedge this exists to
-            # replace.
-            #
-            # Matched by message, not by type, and that is not belt-and-braces. vLLM's
-            # EngineCore RPC stringifies the worker exception and re-raises it client-side
-            # as a bare Exception, so the RefitAborted raised inside the engine arrives
-            # here as Exception(str) and a plain `except RefitAborted` never fires. Job
-            # 6484412 is the proof: the deadline fired, the abort was named in the log, and
-            # the run still wedged at step 4 because this handler did not match.
-            if is_refit_abort(e):
-                raise RefitAborted(str(e)) from e
-            print(f"Exception during collective_rpc for weight update: {e}")
-            import traceback
-
-            traceback.print_exc()
-            return False
-
-    async def init_nccl_reshard_comm_group_async(
-        self,
-        rank_prefix: int,
-        pp_ips: list[str],
-        pp_ports: list[int],
-        pp_size: int,
-        train_ranks_per_stage: int,
-        sub_world_size: int,
+    async def init_weight_transfer_engine_async(
+        self, init_info: dict[str, Any]
     ) -> None:
-        """Async version of init_nccl_reshard_comm_group."""
-        await self.llm.collective_rpc(
-            "init_nccl_reshard_comm_group",
-            args=(
-                rank_prefix,
-                pp_ips,
-                pp_ports,
-                pp_size,
-                train_ranks_per_stage,
-                sub_world_size,
-            ),
+        """Async wrapper for vLLM's native init_weight_transfer_engine."""
+        from vllm.distributed.weight_transfer.base import WeightTransferInitRequest
+
+        assert self.llm is not None
+        await self.llm.init_weight_transfer_engine(
+            WeightTransferInitRequest(init_info=init_info)
         )
 
-    async def prepare_nccl_reshard_refit_info_async(self, refit_info: dict) -> None:
-        """Async version of prepare_nccl_reshard_refit_info."""
-        await self.llm.collective_rpc(
-            "prepare_nccl_reshard_refit_info", args=(refit_info,)
+    async def start_weight_update_async(
+        self, weight_version: str | None = None
+    ) -> None:
+        """Async wrapper for vLLM's native start_weight_update."""
+        assert self.llm is not None
+        await self.llm.start_weight_update(weight_version=weight_version)
+
+    async def start_draft_weight_update_async(
+        self, weight_version: str | None = None
+    ) -> None:
+        """Async wrapper for vLLM's native start_draft_weight_update."""
+        assert self.llm is not None
+        await self.llm.start_draft_weight_update(weight_version=weight_version)
+
+    async def update_weights_async(
+        self, update_info: dict[str, Any] | list[dict[str, Any]]
+    ) -> None:
+        """Async wrapper for vLLM's native update_weights."""
+        from vllm.distributed.weight_transfer.base import WeightTransferUpdateRequest
+
+        assert self.llm is not None
+        await self.llm.update_weights(
+            WeightTransferUpdateRequest(update_info=update_info)
         )
+
+    async def finish_weight_update_async(
+        self, weight_version: str | None = None
+    ) -> None:
+        """Async wrapper for vLLM's native finish_weight_update."""
+        assert self.llm is not None
+        await self.llm.finish_weight_update(weight_version=weight_version)
+        await self._reset_encoder_cache_after_weight_update()
+
+    async def shutdown_weight_transfer_engine_async(self) -> None:
+        """Async wrapper for vLLM's native shutdown_weight_transfer_engine."""
+        if self.llm is not None:
+            await self.llm.shutdown_weight_transfer_engine()
 
     async def nccl_reshard_refit_async(
         self, refit_timeout_s: Optional[float] = None
