@@ -723,23 +723,8 @@ class NvFp4PerTokenWorkerExtension(VllmInternalWorkerExtension):
         """Report this TP/PP worker's selected routed-expert containers."""
         return len(self._get_quantizer()._targets)
 
-    def maybe_init_zmq(self) -> None:
-        """Use a longer ZMQ timeout.
-
-        The first refit re-processes every layer (per-token kernel rebuild plus
-        FlashInfer autotune) before acknowledging the update.
-        """
-        import zmq
-
-        super().maybe_init_zmq()
-        self.zmq_socket.setsockopt(zmq.SNDTIMEO, NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS)
-        self.zmq_socket.setsockopt(zmq.RCVTIMEO, NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS)
-
     def _weight_update_errors_are_fatal(self) -> bool:
         return True
-
-    def _synchronize_before_ipc_data_ack(self) -> None:
-        torch.accelerator.synchronize()
 
 
 def _reject_conflicting_engine_kwargs(llm_kwargs: dict[str, Any]) -> None:

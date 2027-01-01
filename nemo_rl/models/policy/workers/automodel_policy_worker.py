@@ -2291,11 +2291,6 @@ class AutomodelPolicyWorkerImpl(
             if self.cpu_offload:
                 self.model = self.move_to_cpu(self.model)
 
-    def _checkpoint_engine_params(
-        self,
-    ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        return self._iter_refit_params(include_draft=True)
-
     def _iter_vllm_wte_weights(
         self,
         *,

@@ -156,6 +156,8 @@ class VllmWeightTransferSynchronizer(WeightSynchronizer):
             init_info["packed_buffer_size_bytes"] = 4 * (1024**3)
         if self._backend in ("nccl", "sparse_nccl"):
             init_info["use_load_plan"] = True
+        if self._backend in ("sharded_nixl", "sharded_rdt"):
+            init_info["num_consumers"] = self._client.total_workers
         if self._backend in ("nccl", "sparse_nccl", "nccl_m2n"):
             if self._train_cluster is None:
                 raise ValueError(

@@ -1053,41 +1053,6 @@ class VllmGeneration(GenerationInterface):
 
         return step_metrics
 
-    def init_collective(
-        self, ip: str, port: int, world_size: int, *, train_world_size: int
-    ) -> list[ray.ObjectRef]:
-        """Initialize the collective communication."""
-        if not self.worker_group or not self.worker_group.workers:
-            raise RuntimeError("Worker group is not initialized")
-
-        # Choose the appropriate method based on async_engine setting
-        method_name = (
-            "init_collective_async"
-            if self.cfg["vllm_cfg"]["async_engine"]
-            else "init_collective"
-        )
-
-        total_workers = len(self.worker_group.workers)
-        rank_prefix_list = resolve_vllm_rank_prefixes(
-            total_workers, self.dp_size, self.vllm_dp_size
-        )
-
-        # Send world_size and rank for init collective to all workers
-        futures = self.worker_group.run_all_workers_multiple_data(
-            method_name,
-            rank_prefix=rank_prefix_list,
-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-            common_kwargs={
-                "ip": ip,
-                "port": port,
-                "world_size": world_size,
-                "train_world_size": train_world_size,
-            },
-        )
-
-        # this function should co-work with lm_policy, so we should wait for all futures to complete outside
-        return futures
-
     def shard_liveness_ref(self, shard_idx: int) -> ray.ObjectRef:
         """Liveness of the worker leading this shard. The caller need not know the layout."""
         leader_idx = self.worker_group.get_dp_leader_worker_idx(shard_idx)
