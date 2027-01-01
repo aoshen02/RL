@@ -4154,6 +4154,16 @@ class MegatronPolicyWorkerImpl(
             worker_name=str(self),
         )
 
+    def _iter_vllm_wte_weights(
+        self,
+        *,
+        kv_scales: Optional[dict[str, float]] = None,
+        include_draft: bool = True,
+    ):
+        return self._iter_params_with_optional_kv_scales(
+            kv_scales=kv_scales, include_draft=include_draft
+        )
+
     @torch.no_grad()
     def broadcast_weights_for_collective(
         self,

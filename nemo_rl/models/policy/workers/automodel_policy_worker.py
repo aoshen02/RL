@@ -2303,6 +2303,18 @@ class AutomodelPolicyWorkerImpl(
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         return self._iter_refit_params(include_draft=True)
 
+    def _iter_vllm_wte_weights(
+        self,
+        *,
+        kv_scales: Optional[dict[str, float]] = None,
+        include_draft: bool = True,
+    ):
+        if kv_scales is not None:
+            raise NotImplementedError(
+                "FP8 kvcache scales are not supported for the Automodel policy backend."
+            )
+        return self._iter_refit_params(include_draft=include_draft)
+
     @torch.no_grad()
     def broadcast_weights_for_collective(
         self,

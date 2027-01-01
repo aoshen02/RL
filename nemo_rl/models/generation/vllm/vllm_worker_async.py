@@ -2263,14 +2263,20 @@ class VllmAsyncGenerationWorkerImpl(
     ) -> None:
         """Async wrapper for vLLM's native start_weight_update."""
         assert self.llm is not None
-        await self.llm.start_weight_update(weight_version=weight_version)
+        if weight_version is not None:
+            await self.llm.start_weight_update(weight_version=weight_version)
+        else:
+            await self.llm.start_weight_update()
 
     async def start_draft_weight_update_async(
         self, weight_version: str | None = None
     ) -> None:
         """Async wrapper for vLLM's native start_draft_weight_update."""
         assert self.llm is not None
-        await self.llm.start_draft_weight_update(weight_version=weight_version)
+        if weight_version is not None:
+            await self.llm.start_draft_weight_update(weight_version=weight_version)
+        else:
+            await self.llm.start_draft_weight_update()
 
     async def update_weights_async(
         self, update_info: dict[str, Any] | list[dict[str, Any]]
@@ -2288,7 +2294,10 @@ class VllmAsyncGenerationWorkerImpl(
     ) -> None:
         """Async wrapper for vLLM's native finish_weight_update."""
         assert self.llm is not None
-        await self.llm.finish_weight_update(weight_version=weight_version)
+        if weight_version is not None:
+            await self.llm.finish_weight_update(weight_version=weight_version)
+        else:
+            await self.llm.finish_weight_update()
         await self._reset_encoder_cache_after_weight_update()
 
     async def shutdown_weight_transfer_engine_async(self) -> None:
