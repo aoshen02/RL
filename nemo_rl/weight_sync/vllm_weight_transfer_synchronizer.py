@@ -60,10 +60,24 @@ class NeMoRayVLLMWeightSyncClient:
 
     def __init__(self, generation: Any) -> None:
         self._generation = generation
+        self._paused = False
 
     @property
     def total_workers(self) -> int:
         return int(self._generation.total_wte_workers())
+
+    def is_paused(self) -> bool:
+        return self._paused
+
+    def pause_generation(self, **_kwargs: Any) -> None:
+        if hasattr(self._generation, "pause_generation_for_refit"):
+            self._generation.pause_generation_for_refit()
+        self._paused = True
+
+    def resume_generation(self) -> None:
+        if hasattr(self._generation, "resume_generation_after_refit"):
+            self._generation.resume_generation_after_refit()
+        self._paused = False
 
     def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
         self._generation.init_weight_transfer_engine(init_info)
@@ -189,22 +203,17 @@ class VllmWeightTransferSynchronizer(WeightSynchronizer):
                 else nullcontext()
             )
             with timer_ctx:
-                self._client.start_weight_update(weight_version=version_str)
-                try:
-                    futures = self._policy.sync_weights_via_vllm_wte(
-                        backend=self._backend,
-                        client=self._client,
-                        weight_version=version_str,
-                        kv_scales=kv_scales,
-                        refit_timeout_s=self._refit_timeout_s,
-                    )
-                    if futures is not None:
-                        import ray
+                futures = self._policy.sync_weights_via_vllm_wte(
+                    backend=self._backend,
+                    client=self._client,
+                    weight_version=version_str,
+                    kv_scales=kv_scales,
+                    refit_timeout_s=self._refit_timeout_s,
+                )
+                if futures is not None:
+                    import ray
 
-                        ray.get(futures)
-                    self._client.finish_weight_update(weight_version=version_str)
-                except BaseException:
-                    raise
+                    ray.get(futures)
             sync_succeeded = True
         finally:
             if self._colocated:

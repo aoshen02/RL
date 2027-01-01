@@ -475,18 +475,6 @@ class BaseVllmGenerationWorker:
         self._init_config(
             config, bundle_indices, fraction_of_gpus, seed, extra_env_vars
         )
-        self._sparse_refit_receiver: Any = None
-        if (
-            self.is_model_owner
-            and self.cfg.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS
-        ):
-            # Keep sparse receiver dependencies and threads off other refit paths.
-            from nemo_rl.models.generation.vllm.vllm_sparse_refit import (
-                VllmSparseRefitReceiver,
-            )
-
-            self._sparse_refit_receiver = VllmSparseRefitReceiver(self)
-
         if not self.is_model_owner:
             return
 
@@ -759,9 +747,6 @@ class BaseVllmGenerationWorker:
 
         default_worker_extension_cls = (
             "nemo_rl.models.generation.vllm.vllm_backend."
-            "VllmInternalWorkerExtensionWithCheckpointEngine"
-            if checkpoint_engine_config is not None
-            else "nemo_rl.models.generation.vllm.vllm_backend."
             "VllmInternalWorkerExtension"
         )
         _log_effective_quantization_ignore_patterns(self.cfg["vllm_cfg"], vllm_kwargs)
@@ -1537,12 +1522,18 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
     def start_weight_update(self, weight_version: str | None = None) -> None:
         """Begin a native vLLM weight-update session."""
         assert self.llm is not None
-        self.llm.start_weight_update(weight_version=weight_version)
+        if weight_version is not None:
+            self.llm.start_weight_update(weight_version=weight_version)
+        else:
+            self.llm.start_weight_update()
 
     def start_draft_weight_update(self, weight_version: str | None = None) -> None:
         """Begin a native vLLM speculative-draft weight-update session."""
         assert self.llm is not None
-        self.llm.start_draft_weight_update(weight_version=weight_version)
+        if weight_version is not None:
+            self.llm.start_draft_weight_update(weight_version=weight_version)
+        else:
+            self.llm.start_draft_weight_update()
 
     def update_weights(
         self, update_info: dict[str, Any] | list[dict[str, Any]]
@@ -1556,7 +1547,10 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         """Finalize a native vLLM weight-update session."""
         assert self.llm is not None
-        self.llm.finish_weight_update(weight_version=weight_version)
+        if weight_version is not None:
+            self.llm.finish_weight_update(weight_version=weight_version)
+        else:
+            self.llm.finish_weight_update()
 
     def shutdown_weight_transfer_engine(self) -> None:
         """Shut down vLLM's native WeightTransferEngine."""

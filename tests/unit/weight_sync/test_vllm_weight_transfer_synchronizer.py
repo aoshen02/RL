@@ -83,7 +83,9 @@ class _DummyPolicy:
     ) -> None:
         del kv_scales, refit_timeout_s
         self.events.append(("sync_wte", (backend, weight_version)))
+        client.start_weight_update(weight_version=weight_version)
         client.update_weights({"chunk": 0})
+        client.finish_weight_update(weight_version=weight_version)
 
 
 @pytest.mark.parametrize(
