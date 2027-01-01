@@ -524,7 +524,7 @@ class AbstractPolicyWorker:
         refit_timeout_s: Optional[float] = None,
     ) -> None:
         """Stream policy weights (and optional kv_scales) through vLLM WTE."""
-        del client, weight_version, refit_timeout_s
+        del weight_version, refit_timeout_s
         trainer = getattr(self, "_vllm_wte_trainer", None)
         if trainer is None:
             raise RuntimeError(
@@ -537,6 +537,8 @@ class AbstractPolicyWorker:
                 trainer.send_weights(patches)
             else:
                 trainer.send_weights()
+            if kv_scales and hasattr(client, "update_kv_cache_scales"):
+                client.update_kv_cache_scales(kv_scales)
         finally:
             self._vllm_wte_kv_scales = None
 

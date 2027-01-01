@@ -96,6 +96,10 @@ class NeMoRayVLLMWeightSyncClient:
     def finish_weight_update(self, weight_version: str | None = None) -> None:
         self._generation.finish_weight_update(weight_version=weight_version)
 
+    def update_kv_cache_scales(self, kv_scales: dict[str, float]) -> None:
+        if kv_scales and hasattr(self._generation, "update_kv_cache_scales"):
+            self._generation.update_kv_cache_scales(kv_scales)
+
     def shutdown_weight_transfer_engine(self) -> None:
         self._generation.shutdown_weight_transfer_engine()
 

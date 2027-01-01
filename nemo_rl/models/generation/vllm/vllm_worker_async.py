@@ -2279,6 +2279,11 @@ class VllmAsyncGenerationWorkerImpl(BaseVllmGenerationWorker):
             await self.llm.finish_weight_update()
         await self._reset_encoder_cache_after_weight_update()
 
+    async def update_kv_cache_scales_async(self, kv_scales: dict[str, float]) -> None:
+        """Async wrapper for in-place FP8 KV-cache scale updates on vLLM workers."""
+        if self.llm is not None and kv_scales:
+            await self.llm.collective_rpc("update_kv_cache_scales", args=(kv_scales,))
+
     async def shutdown_weight_transfer_engine_async(self) -> None:
         """Async wrapper for vLLM's native shutdown_weight_transfer_engine."""
         if self.llm is not None:

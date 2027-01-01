@@ -1918,6 +1918,14 @@ class VllmGeneration(GenerationInterface):
         method = self._wte_method("shutdown_weight_transfer_engine")
         ray.get([getattr(w, method).remote() for w in self._refit_leader_workers()])
 
+    def update_kv_cache_scales(self, kv_scales: dict[str, float]) -> None:
+        if not kv_scales or not self.worker_group or not self.worker_group.workers:
+            return
+        method = self._wte_method("update_kv_cache_scales")
+        ray.get(
+            [getattr(w, method).remote(kv_scales) for w in self._refit_leader_workers()]
+        )
+
     def start_gpu_profiling(self) -> None:
         """Start GPU profiling."""
         futures = self.worker_group.run_all_workers_single_data("start_gpu_profiling")

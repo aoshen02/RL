@@ -1529,6 +1529,11 @@ class VllmGenerationWorkerImpl(BaseVllmGenerationWorker):
         if self.llm is not None:
             self.llm.shutdown_weight_transfer_engine()
 
+    def update_kv_cache_scales(self, kv_scales: dict[str, float]) -> None:
+        """Update per-tensor FP8 KV-cache scales in place on vLLM workers."""
+        if self.llm is not None and kv_scales:
+            self.llm.collective_rpc("update_kv_cache_scales", args=(kv_scales,))
+
     def nccl_reshard_refit(self, refit_timeout_s: Optional[float] = None) -> bool:
         """Receive weights from training workers via nccl_reshard (xferdtensor)."""
         try:
