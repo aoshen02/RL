@@ -1469,23 +1469,9 @@ def setup(
         )
 
     elif backend == "vllm":
-        # vLLM generation: setup config, then initialize with policy
+        # vLLM generation uses vLLM's native WeightTransferEngine uniformly
+        # via create_weight_synchronizer -> VllmWeightTransferSynchronizer.
         generation_config = cast(VllmConfig, generation_config)
-        refit_transport = generation_config.get("refit_transport")
-        if refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS:
-            # Keep optional remote transport dependencies off the default path.
-            from nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer import (
-                REMOTE_SPARSE_TRANSPORTS,
-                VllmRemoteSparseWeightSynchronizer,
-            )
-
-            remote_transport = REMOTE_SPARSE_TRANSPORTS[refit_transport]
-            remote_synchronizer_cls = VllmRemoteSparseWeightSynchronizer
-        elif refit_transport is not None and refit_transport != "nccl_reshard":
-            # nccl_reshard is handled below via nccl_reshard_refit_enabled,
-            # not via checkpoint-engine.
-            checkpoint_engine_config = checkpoint_engine_refit_config(generation_config)
-            assert checkpoint_engine_config is not None
 
         configure_vllm_for_router_replay(policy_config)
         vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
