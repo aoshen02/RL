@@ -1219,6 +1219,57 @@ def ensure_vllm_source_compat() -> None:
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
 
 
+def _patch_vllm_sparse_nccl_draft_update(patch_logger: Any) -> None:
+    """Enable draft/MTP weight updates on SparseNCCLWeightTransferEngine until upstream merges."""
+    try:
+        from vllm.distributed.weight_transfer.sparse_nccl_engine import (
+            SparseNCCLWeightTransferEngine,
+        )
+    except ImportError:
+        return
+    if not getattr(SparseNCCLWeightTransferEngine, "supports_draft_weight_update", False):
+        SparseNCCLWeightTransferEngine.supports_draft_weight_update = True
+        patch_logger.info(
+            "Patched SparseNCCLWeightTransferEngine.supports_draft_weight_update = True"
+        )
+
+
+def _patch_vllm_packed_ipc_zero_copy(patch_logger: Any) -> None:
+    """Avoid double-copy in PackedIpcConsumer by unpacking whole tensors as views."""
+    try:
+        import torch
+        from vllm.distributed.weight_transfer import ipc_engine, packed_tensor
+    except ImportError:
+        return
+    if getattr(packed_tensor.PackedIpcConsumer, "_nemo_zero_copy_patched", False):
+        return
+
+    orig_receive = packed_tensor.PackedIpcConsumer.receive
+    orig_engine_recv = ipc_engine.IPCWeightTransferEngine.receive_weights
+
+    @functools.wraps(orig_receive)
+    def _receive_views(self: Any, *args: Any, **kwargs: Any) -> Any:
+        first_chunk = self._unpacker is None
+        out = orig_receive(self, *args, **kwargs)
+        if first_chunk and self._unpacker is not None:
+            self._unpacker._views = True
+        return out
+
+    @functools.wraps(orig_engine_recv)
+    def _engine_receive_sync(self: Any, update_info: Any) -> None:
+        orig_engine_recv(self, update_info)
+        if self.packed:
+            # Ensure load_weights copies finish before trainer refills the IPC buffer.
+            torch.accelerator.current_stream(self.device).synchronize()
+
+    packed_tensor.PackedIpcConsumer.receive = _receive_views  # type: ignore[method-assign]
+    packed_tensor.PackedIpcConsumer._nemo_zero_copy_patched = True  # type: ignore[attr-defined]
+    ipc_engine.IPCWeightTransferEngine.receive_weights = _engine_receive_sync  # type: ignore[method-assign]
+    patch_logger.info(
+        "Patched vLLM PackedIpcConsumer for zero-copy views + stream sync"
+    )
+
+
 def _apply_vllm_patches(
     *,
     extra_env_vars: list[str] | None = None,
@@ -1239,6 +1290,8 @@ def _apply_vllm_patches(
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
+    _patch_vllm_sparse_nccl_draft_update(patch_logger)
+    _patch_vllm_packed_ipc_zero_copy(patch_logger)
 
     # ModelFlag reads configs before vLLM registers them. Remove these patches
     # when the vLLM environment uses Transformers >= 5.21.0.

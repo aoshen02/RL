@@ -782,11 +782,15 @@ class BaseVllmGenerationWorker:
             )
 
             colocated = bool((self.cfg.get("colocated") or {}).get("enabled", False))
-            llm_kwargs["weight_transfer_config"] = WeightTransferConfig(
-                backend=resolve_vllm_weight_transfer_backend(
-                    self.cfg, colocated=colocated
-                )
+            wte_backend = resolve_vllm_weight_transfer_backend(
+                self.cfg, colocated=colocated
             )
+            llm_kwargs["weight_transfer_config"] = WeightTransferConfig(
+                backend=wte_backend
+            )
+            # Guard against MoE backends that repack w13 until vllm#76624 merges.
+            if wte_backend == "sparse_nccl":
+                llm_kwargs.setdefault("moe_backend", "triton")
         llm_kwargs.setdefault("worker_extension_cls", default_worker_extension_cls)
         _maybe_enable_vllm_native_tracing(llm_kwargs)
         # Seed every node this engine runs on before it compiles.

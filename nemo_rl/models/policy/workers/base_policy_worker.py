@@ -450,6 +450,7 @@ class AbstractPolicyWorker:
         rank = int(getattr(self, "rank", 0))
         typed_init = _build_vllm_trainer_init_info(backend, init_info, rank=rank)
         worker._vllm_wte_kv_scales = None
+        worker._vllm_wte_sparse_baseline: dict[str, torch.Tensor] = {}
 
         class _NeMoPolicyWeightSource(WeightSource):
             @cached_property
@@ -471,6 +472,47 @@ class AbstractPolicyWorker:
             source=source,
         )
 
+    def _collect_sparse_weight_patches(
+        self, *, kv_scales: Optional[dict[str, float]] = None
+    ) -> list[Any]:
+        """Compute flat-index SparseWeightPatch deltas against the previous sync."""
+        from vllm.distributed.weight_transfer.sparse_nccl_engine import (
+            SparseWeightPatch,
+        )
+
+        baseline = getattr(self, "_vllm_wte_sparse_baseline", {})
+        patches: list[Any] = []
+        for name, tensor in self._iter_vllm_wte_weights(
+            kv_scales=kv_scales, include_draft=False
+        ):
+            cur = tensor.detach().contiguous()
+            prev = baseline.get(name)
+            flat_cur = cur.view(-1)
+            if prev is None or prev.shape != cur.shape or prev.dtype != cur.dtype:
+                indices = torch.arange(
+                    flat_cur.numel(), dtype=torch.int32, device=cur.device
+                )
+                values = flat_cur
+            else:
+                changed = (flat_cur != prev.to(cur.device).view(-1)).nonzero(
+                    as_tuple=False
+                ).view(-1)
+                if changed.numel() == 0:
+                    continue
+                indices = changed.to(torch.int32)
+                values = flat_cur.index_select(0, changed)
+            patches.append(
+                SparseWeightPatch(
+                    name=name,
+                    indices=indices,
+                    values=values,
+                    full_shape=tuple(cur.shape),
+                )
+            )
+            baseline[name] = cur.to("cpu", non_blocking=False).clone()
+        self._vllm_wte_sparse_baseline = baseline
+        return patches
+
     @torch.no_grad()
     def sync_weights_via_vllm_wte(
         self,
@@ -482,7 +524,7 @@ class AbstractPolicyWorker:
         refit_timeout_s: Optional[float] = None,
     ) -> None:
         """Stream policy weights (and optional kv_scales) through vLLM WTE."""
-        del backend, client, weight_version, refit_timeout_s
+        del client, weight_version, refit_timeout_s
         trainer = getattr(self, "_vllm_wte_trainer", None)
         if trainer is None:
             raise RuntimeError(
@@ -490,7 +532,11 @@ class AbstractPolicyWorker:
             )
         self._vllm_wte_kv_scales = kv_scales
         try:
-            trainer.send_weights()
+            if backend.startswith("sparse_"):
+                patches = self._collect_sparse_weight_patches(kv_scales=kv_scales)
+                trainer.send_weights(patches)
+            else:
+                trainer.send_weights()
         finally:
             self._vllm_wte_kv_scales = None
 
@@ -498,6 +544,7 @@ class AbstractPolicyWorker:
         """Shut down this worker's vLLM native TrainerWeightTransferEngine."""
         trainer = getattr(self, "_vllm_wte_trainer", None)
         self._vllm_wte_trainer = None
+        self._vllm_wte_sparse_baseline = {}
         if trainer is not None:
             trainer.shutdown()
 
@@ -505,39 +552,38 @@ class AbstractPolicyWorker:
 def _build_vllm_trainer_init_info(
     backend: str, init_info: dict[str, Any], *, rank: int = 0
 ) -> Any:
-    """Build the typed vLLM TrainerInitInfo object for a given backend name."""
-    payload = {
-        k: v for k, v in init_info.items() if k not in ("backend", "rank_offset")
-    }
-    payload.setdefault("rank", rank)
+    """Build the typed vLLM TrainerInitInfo object, filtering to accepted fields."""
+    from dataclasses import fields
+
     if backend == "nccl":
-        from vllm.distributed.weight_transfer.nccl_engine import NCCLTrainerInitInfo
-
-        return NCCLTrainerInitInfo(**payload)
-    if backend == "ipc":
-        from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
-
-        return IPCTrainerInitInfo(**payload)
-    if backend == "nccl_m2n":
-        from vllm.distributed.weight_transfer.m2n_trainer import M2NTrainerInitInfo
-
-        return M2NTrainerInitInfo(**payload)
-    if backend == "sharded_nixl":
+        from vllm.distributed.weight_transfer.nccl_engine import (
+            NCCLTrainerInitInfo as cls,
+        )
+    elif backend == "ipc":
+        from vllm.distributed.weight_transfer.ipc_engine import (
+            IPCTrainerInitInfo as cls,
+        )
+    elif backend == "nccl_m2n":
+        from vllm.distributed.weight_transfer.m2n_trainer import (
+            M2NTrainerInitInfo as cls,
+        )
+    elif backend == "sharded_nixl":
         from vllm.distributed.weight_transfer.sharded_nixl_trainer import (
-            ShardedNIXLTrainerInitInfo,
+            ShardedNIXLTrainerInitInfo as cls,
         )
-
-        return ShardedNIXLTrainerInitInfo(**payload)
-    if backend == "sparse_nccl":
+    elif backend == "sparse_nccl":
         from vllm.distributed.weight_transfer.sparse_nccl_engine import (
-            SparseNCCLTrainerInitInfo,
+            SparseNCCLTrainerInitInfo as cls,
         )
-
-        return SparseNCCLTrainerInitInfo(**payload)
-    if backend == "sparse_disk":
+    elif backend == "sparse_disk":
         from vllm.distributed.weight_transfer.sparse_disk_engine import (
-            SparseDiskTrainerInitInfo,
+            SparseDiskTrainerInitInfo as cls,
         )
+    else:
+        raise ValueError(f"Unsupported vLLM WTE backend={backend!r}")
 
-        return SparseDiskTrainerInitInfo(**payload)
-    raise ValueError(f"Unsupported vLLM WTE backend={backend!r}")
+    allowed = {f.name for f in fields(cls)}
+    payload = {k: v for k, v in init_info.items() if k in allowed}
+    if "rank" in allowed:
+        payload.setdefault("rank", rank)
+    return cls(**payload)
