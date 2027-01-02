@@ -1053,41 +1053,6 @@ class VllmGeneration(GenerationInterface):
 
         return step_metrics
 
-    def init_collective(
-        self, ip: str, port: int, world_size: int, *, train_world_size: int
-    ) -> list[ray.ObjectRef]:
-        """Initialize the collective communication."""
-        if not self.worker_group or not self.worker_group.workers:
-            raise RuntimeError("Worker group is not initialized")
-
-        # Choose the appropriate method based on async_engine setting
-        method_name = (
-            "init_collective_async"
-            if self.cfg["vllm_cfg"]["async_engine"]
-            else "init_collective"
-        )
-
-        total_workers = len(self.worker_group.workers)
-        rank_prefix_list = resolve_vllm_rank_prefixes(
-            total_workers, self.dp_size, self.vllm_dp_size
-        )
-
-        # Send world_size and rank for init collective to all workers
-        futures = self.worker_group.run_all_workers_multiple_data(
-            method_name,
-            rank_prefix=rank_prefix_list,
-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-            common_kwargs={
-                "ip": ip,
-                "port": port,
-                "world_size": world_size,
-                "train_world_size": train_world_size,
-            },
-        )
-
-        # this function should co-work with lm_policy, so we should wait for all futures to complete outside
-        return futures
-
     def shard_liveness_ref(self, shard_idx: int) -> ray.ObjectRef:
         """Liveness of the worker leading this shard. The caller need not know the layout."""
         leader_idx = self.worker_group.get_dp_leader_worker_idx(shard_idx)
@@ -1882,177 +1847,84 @@ class VllmGeneration(GenerationInterface):
             )
         return names or None
 
-    def update_weights_via_ipc_zmq(self) -> list[ray.ObjectRef]:
-        """Update weights of the policy using IPC handles via ZMQ socket."""
+    def _wte_method(self, name: str) -> str:
+        return f"{name}_async" if self.cfg["vllm_cfg"]["async_engine"] else name
+
+    def total_wte_workers(self) -> int:
+        if not self.worker_group or not self.worker_group.workers:
+            return 0
+        return len(self.worker_group.workers)
+
+    def init_weight_transfer_engine(self, init_info: dict[str, Any]) -> None:
+        """Fan out vLLM native init_weight_transfer_engine across surviving leaders."""
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
-
-        # Choose the appropriate method based on async_engine setting
-        method_name = (
-            "update_weights_via_ipc_zmq_async"
-            if self.cfg["vllm_cfg"]["async_engine"]
-            else "update_weights_via_ipc_zmq"
-        )
-
-        # Use run_all_workers_single_data since no data needs to be passed
-        futures = self.worker_group.run_all_workers_single_data(
-            method_name,
-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-        )
-
-        # this function should co-work with lm_policy, so we should wait for all futures to complete outside
-        return futures
-
-    def update_weights_from_collective(
-        self, refit_timeout_s: Optional[float] = None
-    ) -> list[ray.ObjectRef]:
-        """Update weights of the policy using collective communication."""
-        if not self.worker_group or not self.worker_group.workers:
-            raise RuntimeError("Worker group is not initialized")
-
-        # Choose the appropriate method based on async_engine setting
-        method_name = (
-            "update_weights_from_collective_async"
-            if self.cfg["vllm_cfg"]["async_engine"]
-            else "update_weights_from_collective"
-        )
-
-        # Addressed per surviving leader rather than via run_all_workers_single_data,
-        # which walks the whole group: after a shard is lost that would call its dead
-        # actor and fail the refit, undoing the rebuild that just happened.
-        futures = [
-            getattr(worker, method_name).remote(refit_timeout_s=refit_timeout_s)
-            for worker in self._refit_leader_workers()
-        ]
-
-        # this function should co-work with lm_policy, so we should wait for all futures to complete outside
-        return futures
-
-    def init_nccl_reshard_comm_group(
-        self,
-        pp_ips: list[str],
-        pp_ports: list[int],
-        pp_size: int,
-        train_ranks_per_stage: int,
-        sub_world_size: int,
-    ) -> list[ray.ObjectRef]:
-        """Initialize the nccl_reshard bulk-path comm group(s) on all gen workers.
-
-        One group per PP stage (non-PP = ``pp_size`` 1).
-        """
-        if not self.worker_group or not self.worker_group.workers:
-            raise RuntimeError("Worker group is not initialized")
-
-        method_name = (
-            "init_nccl_reshard_comm_group_async"
-            if self.cfg["vllm_cfg"]["async_engine"]
-            else "init_nccl_reshard_comm_group"
-        )
-
-        rank_prefix_list = resolve_vllm_rank_prefixes(
-            len(self.worker_group.workers), self.dp_size, self.vllm_dp_size
-        )
-
-        futures = self.worker_group.run_all_workers_multiple_data(
-            method_name,
-            rank_prefix=rank_prefix_list,
-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-            common_kwargs={
-                "pp_ips": pp_ips,
-                "pp_ports": pp_ports,
-                "pp_size": pp_size,
-                "train_ranks_per_stage": train_ranks_per_stage,
-                "sub_world_size": sub_world_size,
-            },
-        )
-        # co-works with lm_policy; wait for all futures to complete outside
-        return futures
-
-    def prepare_nccl_reshard_refit_info(self, refit_infos: list[dict]) -> None:
-        """Forward per-layer param metadata to vLLM workers for nccl_reshard refit."""
-        assert len(refit_infos) == 1, "vLLM generation has a single reshard layout"
-        refit_info = refit_infos[0]
-        method_name = (
-            "prepare_nccl_reshard_refit_info_async"
-            if self.cfg["vllm_cfg"]["async_engine"]
-            else "prepare_nccl_reshard_refit_info"
-        )
-        # Surviving leaders only; see update_weights_from_collective. This one matters
-        # doubly: the plan being distributed is the *regenerated* one, sized for the
-        # surviving fleet, and handing it to a shard that is not in that fleet is
-        # meaningless even if its actor happened to answer.
-        futures = [
-            getattr(worker, method_name).remote(refit_info=refit_info)
-            for worker in self._refit_leader_workers()
-        ]
+        method = self._wte_method("init_weight_transfer_engine")
+        leaders = self._refit_leader_workers()
+        if "rank_offset" in init_info:
+            offset = int(init_info["rank_offset"])
+            per_leader = max(1, len(self.worker_group.workers) // max(1, len(leaders)))
+            futures = []
+            for worker in leaders:
+                futures.append(
+                    getattr(worker, method).remote({**init_info, "rank_offset": offset})
+                )
+                offset += per_leader
+        else:
+            futures = [getattr(worker, method).remote(init_info) for worker in leaders]
         ray.get(futures)
 
-    def rebuild_nccl_reshard_comm_group(
-        self,
-        membership: "RefitMembership",
-        pp_ips: list[str],
-        pp_ports: list[int],
-        pp_size: int,
-        train_ranks_per_stage: int,
-        sub_world_size: int,
-        layout_index: int = 0,
-    ) -> list[ray.ObjectRef]:
-        """Re-init the bulk-path comm groups over the surviving shards only.
+    def start_weight_update(self, weight_version: str | None = None) -> None:
+        method = self._wte_method("start_weight_update")
+        ray.get(
+            [
+                getattr(w, method).remote(weight_version=weight_version)
+                for w in self._refit_leader_workers()
+            ]
+        )
 
-        The bulk groups are sized ``train_ranks_per_stage + inference_world_size``, so
-        losing a shard changes their world size as well as the shared
-        ``model_update_group``'s -- both families have to be rebuilt together or the two
-        disagree about who is present.
-        """
-        assert layout_index == 0, "vLLM generation has a single reshard layout"
+    def start_draft_weight_update(self, weight_version: str | None = None) -> None:
+        method = self._wte_method("start_draft_weight_update")
+        ray.get(
+            [
+                getattr(w, method).remote(weight_version=weight_version)
+                for w in self._refit_leader_workers()
+            ]
+        )
+
+    def update_weights(
+        self, update_info: dict[str, Any] | list[dict[str, Any]]
+    ) -> None:
+        method = self._wte_method("update_weights")
+        ray.get(
+            [
+                getattr(w, method).remote(update_info=update_info)
+                for w in self._refit_leader_workers()
+            ]
+        )
+
+    def finish_weight_update(self, weight_version: str | None = None) -> None:
+        method = self._wte_method("finish_weight_update")
+        ray.get(
+            [
+                getattr(w, method).remote(weight_version=weight_version)
+                for w in self._refit_leader_workers()
+            ]
+        )
+
+    def shutdown_weight_transfer_engine(self) -> None:
         if not self.worker_group or not self.worker_group.workers:
-            raise RuntimeError("Worker group is not initialized")
+            return
+        method = self._wte_method("shutdown_weight_transfer_engine")
+        ray.get([getattr(w, method).remote() for w in self._refit_leader_workers()])
 
-        rank_prefixes = resolve_refit_rank_prefixes(
-            membership,
-            len(self.worker_group.workers),
-            self.dp_size,
-            self.vllm_dp_size,
+    def update_kv_cache_scales(self, kv_scales: dict[str, float]) -> None:
+        if not kv_scales or not self.worker_group or not self.worker_group.workers:
+            return
+        method = self._wte_method("update_kv_cache_scales")
+        ray.get(
+            [getattr(w, method).remote(kv_scales) for w in self._refit_leader_workers()]
         )
-
-        method_name = (
-            "init_nccl_reshard_comm_group_async"
-            if self.cfg["vllm_cfg"]["async_engine"]
-            else "init_nccl_reshard_comm_group"
-        )
-        workers = self.worker_group.workers
-        futures: list[ray.ObjectRef] = []
-        for shard_idx, rank_prefix in rank_prefixes.items():
-            leader = workers[shard_idx * membership.workers_per_shard]
-            futures.append(
-                getattr(leader, method_name).remote(
-                    rank_prefix=rank_prefix,
-                    pp_ips=pp_ips,
-                    pp_ports=pp_ports,
-                    pp_size=pp_size,
-                    train_ranks_per_stage=train_ranks_per_stage,
-                    sub_world_size=sub_world_size,
-                )
-            )
-        return futures
-
-    def nccl_reshard_refit(
-        self, refit_timeout_s: Optional[float] = None
-    ) -> list[ray.ObjectRef]:
-        """Receive weights from training workers via nccl_reshard (xferdtensor)."""
-        if not self.worker_group or not self.worker_group.workers:
-            raise RuntimeError("Worker group is not initialized")
-
-        method_name = (
-            "nccl_reshard_refit_async"
-            if self.cfg["vllm_cfg"]["async_engine"]
-            else "nccl_reshard_refit"
-        )
-        # Surviving leaders only; see update_weights_from_collective.
-        return [
-            getattr(worker, method_name).remote(refit_timeout_s=refit_timeout_s)
-            for worker in self._refit_leader_workers()
-        ]
 
     def start_gpu_profiling(self) -> None:
         """Start GPU profiling."""

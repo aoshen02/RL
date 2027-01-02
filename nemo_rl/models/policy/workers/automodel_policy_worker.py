@@ -113,11 +113,6 @@ from nemo_rl.models.policy.utils import (
     send_hf_buckets_via_ipc_actor_impl,
 )
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
-from nemo_rl.models.policy.workers.checkpoint_engine import (
-    AutomodelCheckpointEngineSendMixin,
-    PolicyCheckpointEngineMixin,
-    maybe_preinit_nixl_checkpoint_engine,
-)
 from nemo_rl.models.policy.workers.patches import (
     apply_transformer_engine_patch,
 )
@@ -634,8 +629,6 @@ def _maybe_adapt_tensor_to_hf(
 # This is useful when using worker extension classes.
 class AutomodelPolicyWorkerImpl(
     TQWorkerMixin,
-    AutomodelCheckpointEngineSendMixin,
-    PolicyCheckpointEngineMixin,
     AbstractPolicyWorker,
     ColocatablePolicyInterface,
 ):
@@ -753,7 +746,6 @@ class AutomodelPolicyWorkerImpl(
         self.dp_size = distributed_context.dp_size
         self.tp_size = distributed_context.tp_size
         self.cp_size = distributed_context.cp_size
-        self._nixl_preinit_agent = maybe_preinit_nixl_checkpoint_engine(config)
 
         # Initialize checkpoint manager now that distributed is set up
         requires_synchronous_checkpoint = (
@@ -2299,10 +2291,17 @@ class AutomodelPolicyWorkerImpl(
             if self.cpu_offload:
                 self.model = self.move_to_cpu(self.model)
 
-    def _checkpoint_engine_params(
+    def _iter_vllm_wte_weights(
         self,
-    ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        return self._iter_refit_params(include_draft=True)
+        *,
+        kv_scales: Optional[dict[str, float]] = None,
+        include_draft: bool = True,
+    ):
+        if kv_scales is not None:
+            raise NotImplementedError(
+                "FP8 kvcache scales are not supported for the Automodel policy backend."
+            )
+        return self._iter_refit_params(include_draft=include_draft)
 
     @torch.no_grad()
     def broadcast_weights_for_collective(

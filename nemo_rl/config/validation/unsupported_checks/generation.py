@@ -250,35 +250,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion=f"set {path}.vllm_cfg.refit_prequantize=false.",
             )
 
-        # native reload cannot read prequantized receiver scale names
-        if vllm.get("refit_with_reload_api"):
-            raise_unsupported_feature(
-                feature=f"{path}.vllm_cfg.refit_prequantize",
-                condition=f"using {path}.vllm_cfg.refit_with_reload_api=true",
-                suggestion=f"set {path}.vllm_cfg.refit_prequantize=false.",
-            )
-
-    # reload refit
-    if vllm.get("refit_with_reload_api"):
-        if (
-            colocated_enabled
-            or refit_transport is not None
-            or generation.get("quant_cfg") is not None
-        ):
-            if colocated_enabled:
-                condition = "using colocated vLLM refit"
-            elif checkpoint_engine:
-                condition = "using checkpoint-engine refit"
-            elif refit_transport is not None:
-                condition = f"using refit_transport={refit_transport!r}"
-            else:
-                condition = "using quant_cfg"
-            raise_unsupported_feature(
-                feature=f"{path}.vllm_cfg.refit_with_reload_api=true",
-                condition=condition,
-                suggestion="use default non-colocated collective refit without quant_cfg or set refit_with_reload_api=false.",
-            )
-
     # native mxfp8 linear kernels
     if (
         refit_transport is not None

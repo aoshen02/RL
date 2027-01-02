@@ -106,13 +106,9 @@ from nemo_rl.utils.logger import (
 )
 from nemo_rl.utils.nsys import maybe_gpu_profile_step
 from nemo_rl.utils.timer import TimeoutChecker, Timer
-from nemo_rl.weight_sync.checkpoint_engine_config import (
-    checkpoint_engine_refit_config,
-)
 from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
 )
-from nemo_rl.weight_sync.interfaces import initialize_refit_metadata
 
 # ===============================================================================
 # Configuration
@@ -264,7 +260,6 @@ def setup(
     real_quant = generation_config["backend"] == "vllm" and bool(
         generation_config.get("real_quant")
     )
-    checkpoint_engine_config = None
     configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
         vllm_config = cast(VllmConfig, generation_config)
@@ -272,7 +267,6 @@ def setup(
             policy_config, entry_point="distillation"
         )
         normalize_vllm_refit_config(vllm_config)
-        checkpoint_engine_config = checkpoint_engine_refit_config(vllm_config)
 
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
 
@@ -597,8 +591,7 @@ def setup(
         # Reload the real-quant policy offloaded for vLLM startup.
         student_policy.prepare_for_training()
 
-    managed_refit = checkpoint_engine_config is not None or offload_policy_before_refit
-    if managed_refit:
+    if student_generation is not None:
         assert isinstance(student_generation, VllmGeneration)
         student_generation.weight_synchronizer = create_weight_synchronizer(
             policy=student_policy,
@@ -609,25 +602,6 @@ def setup(
             inference_cluster=inference_cluster,
         )
         student_generation.weight_synchronizer.init_communicator()
-    elif student_generation is not None:
-        initialize_refit_metadata(student_policy, student_generation)
-
-    # if it is not colocated inference, initialize collective communication for update weights
-    if not colocated_inference and not managed_refit:
-        ip, port = train_cluster.get_master_address_and_port()
-        print(f"Using ip: {ip}, port: {port} for collective communication", flush=True)
-        train_world_size = train_cluster.world_size()
-        # inference cluster + head node of the train cluster
-        world_size = train_world_size + inference_nodes * inference_gpus_per_node
-        # init collective
-        futures_train = student_policy.init_collective(
-            ip, port, world_size, train_world_size=train_world_size
-        )
-        futures_inference = student_generation.init_collective(
-            ip, port, world_size, train_world_size=train_world_size
-        )  # type: ignore
-        # wait for all futures to complete
-        ray.get(futures_train + futures_inference)
 
     loss_fn = DistillationLossFn(loss_config)
 

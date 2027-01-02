@@ -330,7 +330,6 @@ class MultiAPIServerPool:
         host.cfg = generation_config
         host.routed_experts_dtype = routed_experts_dtype
         host.is_model_owner = True
-        host._sparse_refit_receiver = None
         host._reserved_socket = listener
         host._reserved_port = listener.getsockname()[1]
         host._reserved_node_ip = node_ip

@@ -283,137 +283,6 @@ def _patch_vllm_llama_eagle3_own_lm_head(logger) -> None:
 # RayExecutorV2 is also patched at runtime by nemo_rl/utils/vllm_nsight_plugin.py
 # (wraps _build_runtime_env; swaps the executor module's `ray` for per-worker GPU
 # metrics). Check both on a vLLM bump.
-def _patch_vllm_ray_executor_v2_tcpstore_port(logger) -> None:
-    """Keep RayExecutorV2's TCPStore port out of the MessageQueue's scan range.
-
-    vLLM 0.25's ``RayExecutorV2._init_executor`` picks the torch.distributed
-    TCPStore port with a bind-probe (Step 3) but only binds it much later, in
-    the rank-0 worker's ``init_process_group``. In between, Step 4 builds the
-    broadcast ``MessageQueue``; when the engine spans nodes that queue needs a
-    real TCP socket, so it calls ``get_open_port()`` and *binds and holds* the
-    result (``shm_broadcast.py``: ``remote_subscribe_port = get_open_port()``
-    then ``remote_socket.bind(...)``). Both searches start at ``VLLM_PORT``, so
-    the queue deterministically takes the very port the probe just released and
-    engine startup dies with ``EADDRINUSE`` (DeepSeek-V3 generation TP=32,
-    observed on port 7000). Engines that fit on one node use a shm/ipc socket
-    instead and never allocate a TCP port here, which is why only node-spanning
-    engines are affected.
-
-    Offsetting the TCPStore search past the queue's scan range removes the
-    collision while keeping both ports inside the engine's 100-port window, and
-    therefore below the OS ephemeral floor. That band is deliberate: leaving
-    ``VLLM_PORT`` unset would send vLLM to kernel-assigned ephemeral ports and
-    reintroduce the TOCTOU contention this layout exists to prevent (#2380,
-    #3103).
-
-    The offset must be applied *before* the ``local_dp_rank is None`` test, not
-    inside it. vLLM's own disjoint-window branch below reads as if it only
-    applies to DP engines, but ``ParallelConfig.__post_init__`` takes the
-    "offline SPMD" path for every engine NeMo-RL builds and assigns
-    ``data_parallel_rank_local = envs.VLLM_DP_RANK_LOCAL`` (0 by default) and
-    ``data_parallel_master_port = envs.VLLM_DP_MASTER_PORT`` (0 by default). So
-    a plain non-DP engine arrives here with ``local_dp_rank=0``, not ``None``:
-    the ``None`` branch is dead, and the DP branch searches from
-    ``0 + 100 + 0 * 32 = 100``, fails all 32 attempts on the privileged range,
-    and falls through to ``get_open_port()`` — straight back to ``VLLM_PORT``.
-    That is exactly the port the MessageQueue takes. See RL-1104.
-
-    vLLM 0.29 fixes the race upstream (vllm-project/vllm#53666, #50969): the
-    rank-0 actor now binds the TCPStore itself, on a kernel-assigned port, and
-    *holds* that socket (``self._dist_init_store = store``) until
-    ``init_process_group`` reuses it, so there is no probe/bind window for the
-    MessageQueue to land in. That is not the TOCTOU pattern the reserved band
-    guards against (the port is never released between selection and use), and
-    ``_select_tcpstore_port`` no longer exists to patch. When that upstream
-    marker is present this function logs at info level and leaves the file
-    alone.
-
-    Returns without raising when neither form is found, but logs at warning
-    level so a silent no-op is visible in worker logs.
-    """
-    try:
-        file_to_patch = _get_vllm_file("v1/executor/ray_executor_v2.py")
-    except RuntimeError:
-        logger.warning(
-            "Could not locate ray_executor_v2.py; TCPStore port patch NOT applied. "
-            "Engines spanning nodes may fail with EADDRINUSE at startup."
-        )
-        return
-
-    # vLLM >= 0.29: RayWorkerProc.create_dist_init_method binds and keeps the
-    # TCPStore before publishing its port (vllm-project/vllm#50969).
-    upstream_fix_marker = "self._dist_init_store = store"
-    marker = "start_port=envs.VLLM_PORT + 32"
-    old_snippet = (
-        "        if local_dp_rank is None:\n            return get_open_port()\n"
-    )
-    new_snippet = (
-        "        if envs.VLLM_PORT is not None:\n"
-        "            # NeMo-RL: this port and the broadcast MessageQueue's remote\n"
-        "            # socket are both allocated from VLLM_PORT, but the queue\n"
-        "            # binds and holds its port before this one is bound in the\n"
-        "            # rank-0 worker, so a shared search collides. Search a window\n"
-        "            # past the queue's, still inside the engine's reserved\n"
-        "            # 100-port band.\n"
-        "            #\n"
-        "            # This has to run *before* the local_dp_rank test below:\n"
-        "            # ParallelConfig leaves a non-DP engine with\n"
-        "            # data_parallel_rank_local=0 (not None) and\n"
-        "            # data_parallel_master_port=0, so that branch searches from\n"
-        "            # port 100, fails on the privileged range, and falls back to\n"
-        "            # get_open_port() -- straight back to VLLM_PORT.\n"
-        "            try:\n"
-        "                return _get_open_port(\n"
-        "                    start_port=envs.VLLM_PORT + 32, max_attempts=32\n"
-        "                )\n"
-        "            except RuntimeError:\n"
-        "                pass\n"
-        "        if local_dp_rank is None:\n"
-        "            return get_open_port()\n"
-    )
-
-    with _locked_file_patch(file_to_patch) as (content, write_back):
-        if marker in content:
-            logger.info("vLLM RayExecutorV2 TCPStore port patch already applied.")
-            return
-        if upstream_fix_marker in content:
-            logger.info(
-                "vLLM binds the RayExecutorV2 TCPStore before publishing its port "
-                "(vllm-project/vllm#50969); NeMo-RL TCPStore port patch not needed."
-            )
-            return
-
-        if old_snippet not in content:
-            logger.warning(
-                "Could not apply RayExecutorV2 TCPStore port patch: expected "
-                "snippet not found in %s. The vLLM version may have changed. "
-                "Engines spanning nodes may fail with EADDRINUSE at startup.",
-                file_to_patch,
-            )
-            return
-
-        content = content.replace(old_snippet, new_snippet, 1)
-        write_back(content)
-
-    # Read back so a patch that silently failed to land is not reported as
-    # applied; this is the failure mode that previously went unnoticed.
-    try:
-        with open(file_to_patch) as handle:
-            applied = marker in handle.read()
-    except OSError as error:
-        logger.warning("Could not verify TCPStore port patch: %s", error)
-        return
-
-    if applied:
-        logger.info("Successfully patched vLLM RayExecutorV2 TCPStore port selection.")
-    else:
-        logger.warning(
-            "RayExecutorV2 TCPStore port patch did not persist to %s. Engines "
-            "spanning nodes may fail with EADDRINUSE at startup.",
-            file_to_patch,
-        )
-
-
 def _patch_vllm_shm_broadcast_bind_retry(logger) -> None:
     """Keep MessageQueue's remote socket in the reserved band with bind retries.
 
@@ -1219,6 +1088,57 @@ def ensure_vllm_source_compat() -> None:
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
 
 
+def _patch_vllm_sparse_nccl_draft_update(patch_logger: Any) -> None:
+    """Enable draft/MTP weight updates on SparseNCCLWeightTransferEngine until upstream merges."""
+    try:
+        from vllm.distributed.weight_transfer.sparse_nccl_engine import (
+            SparseNCCLWeightTransferEngine,
+        )
+    except ImportError:
+        return
+    if not getattr(SparseNCCLWeightTransferEngine, "supports_draft_weight_update", False):
+        SparseNCCLWeightTransferEngine.supports_draft_weight_update = True
+        patch_logger.info(
+            "Patched SparseNCCLWeightTransferEngine.supports_draft_weight_update = True"
+        )
+
+
+def _patch_vllm_packed_ipc_zero_copy(patch_logger: Any) -> None:
+    """Avoid double-copy in PackedIpcConsumer by unpacking whole tensors as views."""
+    try:
+        import torch
+        from vllm.distributed.weight_transfer import ipc_engine, packed_tensor
+    except ImportError:
+        return
+    if getattr(packed_tensor.PackedIpcConsumer, "_nemo_zero_copy_patched", False):
+        return
+
+    orig_receive = packed_tensor.PackedIpcConsumer.receive
+    orig_engine_recv = ipc_engine.IPCWeightTransferEngine.receive_weights
+
+    @functools.wraps(orig_receive)
+    def _receive_views(self: Any, *args: Any, **kwargs: Any) -> Any:
+        first_chunk = self._unpacker is None
+        out = orig_receive(self, *args, **kwargs)
+        if first_chunk and self._unpacker is not None:
+            self._unpacker._views = True
+        return out
+
+    @functools.wraps(orig_engine_recv)
+    def _engine_receive_sync(self: Any, update_info: Any) -> None:
+        orig_engine_recv(self, update_info)
+        if self.packed:
+            # Ensure load_weights copies finish before trainer refills the IPC buffer.
+            torch.accelerator.current_stream(self.device).synchronize()
+
+    packed_tensor.PackedIpcConsumer.receive = _receive_views  # type: ignore[method-assign]
+    packed_tensor.PackedIpcConsumer._nemo_zero_copy_patched = True  # type: ignore[attr-defined]
+    ipc_engine.IPCWeightTransferEngine.receive_weights = _engine_receive_sync  # type: ignore[method-assign]
+    patch_logger.info(
+        "Patched vLLM PackedIpcConsumer for zero-copy views + stream sync"
+    )
+
+
 def _apply_vllm_patches(
     *,
     extra_env_vars: list[str] | None = None,
@@ -1232,13 +1152,14 @@ def _apply_vllm_patches(
 
     _forward_env_vars_to_ray_workers(extra_env_vars)
     _patch_vllm_llama_eagle3_own_lm_head(patch_logger)
-    _patch_vllm_ray_executor_v2_tcpstore_port(patch_logger)
     _patch_vllm_shm_broadcast_bind_retry(patch_logger)
     _patch_vllm_generation_config_stop_set(patch_logger)
     _patch_vllm_radio_layerscale_loader(patch_logger)
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
+    _patch_vllm_sparse_nccl_draft_update(patch_logger)
+    _patch_vllm_packed_ipc_zero_copy(patch_logger)
 
     # ModelFlag reads configs before vLLM registers them. Remove these patches
     # when the vLLM environment uses Transformers >= 5.21.0.

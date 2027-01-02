@@ -183,11 +183,6 @@ from nemo_rl.models.policy.utils import (
     send_hf_buckets_via_ipc_actor_impl,
 )
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
-from nemo_rl.models.policy.workers.checkpoint_engine import (
-    MegatronCheckpointEngineSendMixin,
-    PolicyCheckpointEngineMixin,
-    maybe_preinit_nixl_checkpoint_engine,
-)
 from nemo_rl.models.policy.workers.patches import apply_transformer_engine_patch
 from nemo_rl.telemetry.instrumentation import accepts_trace_context
 from nemo_rl.telemetry.setup import (
@@ -710,8 +705,6 @@ class MegatronPolicyWorkerImpl(
     MegatronGenerationMixin,
     MegatronGenerationRefitMixin,
     TQWorkerMixin,
-    MegatronCheckpointEngineSendMixin,
-    PolicyCheckpointEngineMixin,
     AbstractPolicyWorker,
     ColocatablePolicyInterface,
     RefitBuilderInterface,
@@ -723,7 +716,6 @@ class MegatronPolicyWorkerImpl(
     # begin/abort; None when no step is open. Declared at class level so
     # ``self._train_step_state = None`` after finish/abort type-checks.
     _train_step_state: Optional[dict[str, Any]] = None
-    _remote_sparse_refit: Any = None
     _async_checkpoint_cuda_cache_active: bool = False
     _shape_profiles: Optional[compile_cache.ShapeProfiles] = None
 
@@ -924,7 +916,7 @@ class MegatronPolicyWorkerImpl(
         self._refit_param_info_hf: Optional[
             dict[str, tuple[torch.Size, torch.dtype]]
         ] = None
-        self._nixl_preinit_agent = maybe_preinit_nixl_checkpoint_engine(config)
+        self._nixl_preinit_agent = None
 
         # Set rank for non-collocated to check which ranks to broadcast from
         self.rank = get_rank_safe()
@@ -3705,62 +3697,6 @@ class MegatronPolicyWorkerImpl(
             return model.config
         return None
 
-    @torch.no_grad()
-    @wrap_with_nvtx_name("megatron_policy_worker/init_remote_sparse_delta_baseline")
-    def init_remote_sparse_delta_baseline(
-        self,
-        *,
-        shard_rank: int,
-        shard_count: int,
-        transport: str,
-    ) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
-        return self._require_remote_sparse_refit().initialize_baseline(
-            shard_rank=shard_rank,
-            shard_count=shard_count,
-            transport=transport,
-        )
-
-    @torch.no_grad()
-    @wrap_with_nvtx_name("megatron_policy_worker/stream_remote_sparse_weights")
-    def stream_remote_sparse_weights(
-        self,
-        transport: str,
-        targets: list[str],
-        *,
-        transfer_id: str,
-        api_key_env_var: Optional[str],
-        timeout_s: float,
-        shard_rank: int,
-        shard_count: int,
-        overwrite_names: list[str],
-    ) -> dict[str, int]:
-        return self._require_remote_sparse_refit().stream(
-            transport,
-            targets,
-            transfer_id=transfer_id,
-            api_key_env_var=api_key_env_var,
-            timeout_s=timeout_s,
-            shard_rank=shard_rank,
-            shard_count=shard_count,
-            overwrite_names=overwrite_names,
-        )
-
-    def _require_remote_sparse_refit(self) -> Any:
-        if self._remote_sparse_refit is None:
-            from nemo_rl.models.policy.workers.megatron_remote_sparse_refit import (
-                MegatronRemoteSparseRefit,
-            )
-
-            refit_config = self.cfg["generation"]["refit_cfg"]
-            assert refit_config is not None
-            self._remote_sparse_refit = MegatronRemoteSparseRefit(
-                self, refit_config.sparse
-            )
-        return self._remote_sparse_refit
-
-    def finish_remote_sparse_delta_sync(self, *, succeeded: bool) -> None:
-        self._require_remote_sparse_refit().finish(succeeded)
-
     def _is_fp8_export(self) -> bool:
         """Return True if the train side stores weights as TE blockwise FP8."""
         return is_blockwise_fp8_param_storage(self.fp8_cfg)
@@ -4152,6 +4088,16 @@ class MegatronPolicyWorkerImpl(
             zmq_socket=self.zmq_socket,
             rank=self.rank,
             worker_name=str(self),
+        )
+
+    def _iter_vllm_wte_weights(
+        self,
+        *,
+        kv_scales: Optional[dict[str, float]] = None,
+        include_draft: bool = True,
+    ):
+        return self._iter_params_with_optional_kv_scales(
+            kv_scales=kv_scales, include_draft=include_draft
         )
 
     @torch.no_grad()

@@ -32,9 +32,6 @@ from nemo_rl.models.generation.constants import (
     TRTLLM_BACKEND,
     VLLM_BACKEND,
 )
-from nemo_rl.weight_sync.checkpoint_engine_config import (
-    checkpoint_engine_refit_config,
-)
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
 
@@ -86,18 +83,20 @@ def create_weight_synchronizer(
 
     offload_policy_before_refit = policy.cfg["offload_policy_before_refit"]
 
-    checkpoint_engine_config = (
-        checkpoint_engine_refit_config(generation.cfg)
-        if generation_backend == VLLM_BACKEND
-        else None
-    )
-    if checkpoint_engine_config is not None:
-        from nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer import (
-            CheckpointEngineWeightSynchronizer,
+    if generation_backend == VLLM_BACKEND:
+        from nemo_rl.weight_sync.vllm_weight_transfer_synchronizer import (
+            VllmWeightTransferSynchronizer,
         )
 
-        return CheckpointEngineWeightSynchronizer(
-            policy, generation, checkpoint_engine_config
+        return VllmWeightTransferSynchronizer(
+            policy=policy,
+            generation=generation,
+            colocated=colocated,
+            train_cluster=train_cluster,
+            inference_cluster=inference_cluster,
+            refit_buffer_size_gb=refit_buffer_size_gb,
+            refit_timeout_s=refit_timeout_s,
+            offload_policy_before_refit=offload_policy_before_refit,
         )
 
     if generation_backend == MEGATRON_BACKEND:
